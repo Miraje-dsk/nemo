@@ -85,6 +85,7 @@
 #include <libnemo-private/nemo-module.h>
 #include <libnemo-private/nemo-mount-operation.h>
 #include <libnemo-private/nemo-program-choosing.h>
+#include <libnemo-private/nemo-progress-info-manager.h>
 #include <libnemo-private/nemo-trash-monitor.h>
 #include <libnemo-private/nemo-ui-utilities.h>
 #include <libnemo-private/nemo-signaller.h>
@@ -310,6 +311,9 @@ struct NemoViewDetails
     GtkActionGroup *copy_move_action_groups[4];
     guint bookmarks_changed_id;
 
+    NemoProgressInfoManager *progress_info_manager;
+    guint new_progress_info_handler_id;
+
 	GdkPoint context_menu_position;
 
     gboolean showing_bookmarks_in_to_menus;
@@ -386,6 +390,11 @@ static void     update_templates_directory                     (NemoView *view);
 static void     user_dirs_changed                              (NemoView *view);
 
 static gboolean file_list_all_are_folders                      (GList *file_list);
+
+static void nemo_view_volume_space_operation_finished (NemoView *view);
+static void nemo_view_new_file_operation (NemoProgressInfoManager *manager,
+                                          NemoProgressInfo        *info,
+                                          NemoView                *view);
 
 static void unschedule_pop_up_location_context_menu (NemoView *view);
 static void disconnect_bookmark_signals (NemoView *view);
@@ -2749,6 +2758,37 @@ have_bulk_rename_tool (void)
 	return have_tool;
 }
 
+/* A file operation has just finished. Any of them (deleting, trashing,
+ * emptying the trash, moving, copying...) can have changed the amount of
+ * free space on this view's volume, no matter which folder or window the
+ * operation was started from, so re-query the figures. The status bar reads
+ * them from a cached, rate-limited lookup, which wouldn't otherwise notice
+ * a change it wasn't told about - like a trash emptied from another folder.
+ * When the figures do differ, NemoFile emits "changed", which the view
+ * already listens to for its directory file, and the status bar updates.
+ */
+static void
+nemo_view_volume_space_operation_finished (NemoView *view)
+{
+    g_return_if_fail (NEMO_IS_VIEW (view));
+
+    if (view->details->directory_as_file == NULL) {
+        return;
+    }
+
+    nemo_file_refresh_volume_space (view->details->directory_as_file, TRUE);
+}
+
+static void
+nemo_view_new_file_operation (NemoProgressInfoManager *manager,
+                              NemoProgressInfo        *info,
+                              NemoView                *view)
+{
+    g_signal_connect_object (info, "finished",
+                             G_CALLBACK (nemo_view_volume_space_operation_finished),
+                             view, G_CONNECT_SWAPPED);
+}
+
 static void
 nemo_view_init (NemoView *view)
 {
@@ -2890,6 +2930,18 @@ nemo_view_init (NemoView *view)
         g_signal_connect_swapped (view->details->bookmarks, "changed",
                       G_CALLBACK (schedule_update_menus),
                       view);
+
+    /* Keep the status bar's free space up to date after file operations */
+    view->details->progress_info_manager = nemo_progress_info_manager_new ();
+    view->details->new_progress_info_handler_id =
+        g_signal_connect_object (view->details->progress_info_manager, "new-progress-info",
+                                 G_CALLBACK (nemo_view_new_file_operation), view, 0);
+
+    GList *l;
+    for (l = nemo_progress_info_manager_get_all_infos (view->details->progress_info_manager);
+         l != NULL; l = l->next) {
+        nemo_view_new_file_operation (view->details->progress_info_manager, l->data, view);
+    }
 }
 
 static void
@@ -3025,6 +3077,13 @@ nemo_view_destroy (GtkWidget *object)
 	}
 
     g_signal_handlers_disconnect_by_func (nemo_plugin_preferences, G_CALLBACK (plugin_prefs_changed), view);
+
+    if (view->details->new_progress_info_handler_id != 0) {
+        g_signal_handler_disconnect (view->details->progress_info_manager,
+                                     view->details->new_progress_info_handler_id);
+        view->details->new_progress_info_handler_id = 0;
+    }
+    g_clear_object (&view->details->progress_info_manager);
 
 	GTK_WIDGET_CLASS (nemo_view_parent_class)->destroy (object);
 }
